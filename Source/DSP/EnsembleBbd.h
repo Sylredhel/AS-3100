@@ -4,26 +4,116 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
-#include <vector>
 
 namespace as3100
 {
+
+// True 512-Stage Variable-Clock Matsushita MN3004 Bucket Brigade Line.
+// Actually clocks a 512-bucket circular shift register at f_clk(t) = 256 / D(t)
+// (~18 kHz .. ~58 kHz) with exact sub-sample clock crossing interpolation,
+// realistic charge-transfer smearing (dynamic HF softening as delay lengthens),
+// and subtle BBD bucket-stage nonlinearity + warm analog clock floor.
+class Mn3004BucketLine
+{
+public:
+    static constexpr int kNumBuckets = 512;
+    static constexpr int kBucketMask = kNumBuckets - 1;
+
+    void prepare(double sampleRate, uint32_t noiseSeed) noexcept
+    {
+        sr = std::max(8000.0, sampleRate);
+        rng.seed(noiseSeed);
+        reset();
+    }
+
+    void reset() noexcept
+    {
+        buckets.fill(0.0);
+        writePos = 0;
+        clkPhase = 0.0;
+        prevIn = 0.0;
+        prevOut = 0.0;
+        curOut = 0.0;
+        transferState = 0.0;
+    }
+
+    // delaySec: instantaneous BBD delay time (256 / f_clk)
+    // Returns zero-order/linearly reconstructed bucket output ready for the Q405/Q410 LPF
+    double processSample(double x, double delaySec) noexcept
+    {
+        // 512-stage BBD takes 256 full clock periods (512 half-clock transfers)
+        const double safeDelay = std::clamp(delaySec, 0.0028, 0.022);
+        const double fClk = std::clamp(256.0 / safeDelay, 11500.0, 92000.0);
+        const double clkStep = fClk / sr;
+
+        // Dynamic charge-transfer inefficiency: slightly darker & smokier at slower clocks
+        // (characteristic 1977 MN3004 bucket loss across 512 transfers)
+        const double lossAlpha = std::clamp(0.14 + (1.0 - (fClk / 65000.0)) * 0.24, 0.08, 0.42);
+
+        clkPhase += clkStep;
+        int ticks = 0;
+        while (clkPhase >= 1.0 && ticks < 8)
+        {
+            clkPhase -= 1.0;
+            ++ticks;
+
+            // Exact sub-sample input interpolation at the true clock edge
+            const double fracBack = std::clamp(clkPhase / std::max(1e-6, clkStep), 0.0, 1.0);
+            const double xAtEdge = x - fracBack * (x - prevIn);
+
+            // Authentic MN3004 charge-transfer nonlinearity + tiny bucket bias floor (-74 dB)
+            const double z = xAtEdge * 1.28;
+            const double bucketVal = fastTanh(z + 0.055 * (std::sqrt(1.0 + z * z) - 1.0)) * (1.0 / 1.28)
+                                   + rng.nextBipolar() * 0.00018;
+
+            // Apply cumulative 512-stage transfer smearing at bucket input
+            transferState += (1.0 - lossAlpha) * (bucketVal - transferState);
+
+            // Read oldest bucket (512 half-steps behind = 256 full clock ticks -> index -256)
+            const int readPos = (writePos - 256) & kBucketMask;
+            prevOut = curOut;
+            curOut = buckets[static_cast<size_t>(readPos)];
+
+            buckets[static_cast<size_t>(writePos)] = transferState;
+            writePos = (writePos + 1) & kBucketMask;
+        }
+        if (clkPhase >= 1.0)
+            clkPhase -= std::floor(clkPhase);
+
+        prevIn = x;
+
+        // Smooth sub-sample clock-edge reconstruction (eliminates digital host-rate beat noise
+        // while preserving genuine BBD clock-rate aliasing & warm sample-and-hold character)
+        const double t = std::clamp(clkPhase, 0.0, 1.0);
+        return prevOut + t * (curOut - prevOut);
+    }
+
+private:
+    double sr = 48000.0;
+    std::array<double, kNumBuckets> buckets {};
+    int writePos = 0;
+    double clkPhase = 0.0;
+    double prevIn = 0.0;
+    double prevOut = 0.0;
+    double curOut = 0.0;
+    double transferState = 0.0;
+    FastRng rng;
+};
 
 // Component-level model of Korg PS-3100 KLM-76 Dual MN3004 BBD Ensemble
 // (Schematic DWG X-1206, Page 15):
 //
 //   1. Input 2nd-order Sallen-Key Anti-Aliasing LPF (IC-44a 4558):
 //        R401 = R402 = 47k, C401 = 470 pF, C402 = 100 pF => fc = 15.62 kHz, Q = 1.084
-//      Plus IC-44b warm pre-BBD drive into the MN3004 bucket stages.
-//   2. Two Parallel 512-Stage MN3004 BBD Delay Lines (IC-41 & IC-42):
-//        Separated temporal planes (~6.2 ms +/- 1.85 ms and ~11.2 ms +/- 2.25 ms)
-//        eliminate thin mono comb-filter cancellation and yield thick multi-voice motion.
-//   3. Exact CD4069 3-Stage RC Phase-Shift LFO Rates (IC-43, R = 1M, C = 0.039/0.047 uF):
+//      Plus IC-44b warm drive into the dual MN3004 buckets.
+//   2. Two Parallel True Variable-Clock 512-Stage MN3004 BBD Lines (IC-41 & IC-42):
+//        Separated temporal planes (~6.4 ms +/- 1.9 ms and ~11.4 ms +/- 2.4 ms)
+//        clocked from ~18.5 kHz to ~56 kHz so real bucket-rate warmth & subtle BBD
+//        clock texture breathe dynamically with the modulation!
+//   3. Exact CD4069 3-Stage RC Phase-Shift LFOs (IC-43, R = 1M, C = 0.039 / 0.047 uF):
 //        LFO 1: ~2.36 Hz (+ slow 0.48 Hz organic drift)
 //        LFO 2: ~1.96 Hz (0.83x asynchronous ratio + slow 0.37 Hz drift)
-//        Produces rich +/- 40-50 cents chorused analog ensemble shimmer!
-//   4. Warm BBD Output Reconstruction LPFs (~8.8 kHz, Q = 1.05) + gentle 32 Hz wet HPF
-//      to preserve massive low-end foundation.
+//   4. Output Reconstruction 2nd-order LPFs (Q405 / Q410: ~8.4 / 8.0 kHz) + 32 Hz wet HPF.
 //   5. Authentic MONO Summing Stage (IC-32 4558) with click-free 12 ms crossfade.
 class Klm76EnsembleBbd
 {
@@ -32,20 +122,12 @@ public:
     {
         sr = std::max(8000.0, sampleRate);
 
-        // Allocate power-of-2 delay ring buffers covering >= 40 ms at up to 192 kHz
-        int needed = static_cast<int>(std::ceil(sr * 0.045)) + 16;
-        int sz = 512;
-        while (sz < needed)
-            sz <<= 1;
-        bufMask = sz - 1;
-        delayBuf1.assign(static_cast<size_t>(sz), 0.0);
-        delayBuf2.assign(static_cast<size_t>(sz), 0.0);
-        writeIdx = 0;
+        bbdLine1.prepare(sr, 0x30040001u);
+        bbdLine2.prepare(sr, 0x30040002u);
 
-        // KLM-76 input LPF + warm MN3004 output reconstruction LPFs + low-end preserving wet HPFs
-        inputLpf.prepare(sr, 15620.0, 1.084);
-        outLpf1.prepare(sr, 8800.0, 1.050);
-        outLpf2.prepare(sr, 8400.0, 1.050);
+        inputLpf.prepare(sr, 14800.0, 1.084);
+        outLpf1.prepare(sr, 8400.0, 1.060);
+        outLpf2.prepare(sr, 7900.0, 1.060);
         wetHpf1.prepare(sr, 32.0);
         wetHpf2.prepare(sr, 32.0);
 
@@ -59,7 +141,6 @@ public:
         slowPhase1 = 0.13;
         slowPhase2 = 0.61;
 
-        // 12 ms click-free Ensemble switch crossfade
         fadeCoeff = 1.0 - std::exp(-1.0 / std::max(1.0, 0.012 * sr));
         wetBlend = 0.0;
 
@@ -68,9 +149,8 @@ public:
 
     void reset() noexcept
     {
-        std::fill(delayBuf1.begin(), delayBuf1.end(), 0.0);
-        std::fill(delayBuf2.begin(), delayBuf2.end(), 0.0);
-        writeIdx = 0;
+        bbdLine1.reset();
+        bbdLine2.reset();
         inputLpf.reset();
         outLpf1.reset();
         outLpf2.reset();
@@ -85,19 +165,10 @@ public:
 
     double processSample(double x, bool enabled) noexcept
     {
-        // Always feed the BBD circuit so switching ENSEMBLE ON never clicks
+        // Always feed BBD lines so toggling ENSEMBLE ON never clicks
         const double preIn = inputLpf.processLowPass(x);
 
-        // Authentic IC-44 + MN3004 warm asymmetrical bucket-stage saturation
-        constexpr double bbdDrive = 1.35;
-        constexpr double bbdAsym = 0.06;
-        const double zb = bbdDrive * preIn;
-        const double bbdIn = fastTanh(zb + bbdAsym * (std::sqrt(1.0 + zb * zb) - 1.0)) * (1.0 / bbdDrive);
-
-        delayBuf1[static_cast<size_t>(writeIdx)] = bbdIn;
-        delayBuf2[static_cast<size_t>(writeIdx)] = bbdIn;
-
-        // Advance dual asynchronous CD4069 LFOs + subtle slow drift
+        // Advance dual asynchronous CD4069 LFOs + slow drift
         lfoPhase1 += lfoInc1;   if (lfoPhase1 >= 1.0) lfoPhase1 -= 1.0;
         lfoPhase2 += lfoInc2;   if (lfoPhase2 >= 1.0) lfoPhase2 -= 1.0;
         slowPhase1 += slowInc1; if (slowPhase1 >= 1.0) slowPhase1 -= 1.0;
@@ -110,22 +181,19 @@ public:
                           + 0.06 * std::sin(3.0 * kTwoPi * lfoPhase2)
                           + 0.20 * std::sin(kTwoPi * slowPhase2);
 
-        // Two separated 512-stage MN3004 temporal planes (~6.2 ms & ~11.2 ms)
-        const double dSamp1 = std::clamp((0.0062 + 0.00185 * mod1) * sr, 2.0, static_cast<double>(bufMask - 4));
-        const double dSamp2 = std::clamp((0.0112 + 0.00225 * mod2) * sr, 2.0, static_cast<double>(bufMask - 4));
+        // True variable-clock MN3004 bucket delays:
+        // BBD 1: 4.5 ms .. 8.3 ms (f_clk ~31 kHz .. 57 kHz)
+        // BBD 2: 9.0 ms .. 13.8 ms (f_clk ~18.5 kHz .. 28.4 kHz -> smoky darker voice!)
+        const double raw1 = bbdLine1.processSample(preIn, 0.0064 + 0.0019 * mod1);
+        const double raw2 = bbdLine2.processSample(preIn, 0.0114 + 0.0024 * mod2);
 
-        const double raw1 = readHermite(delayBuf1, dSamp1);
-        const double raw2 = readHermite(delayBuf2, dSamp2);
-
-        writeIdx = (writeIdx + 1) & bufMask;
-
-        // Warm BBD output reconstruction LPFs (~8.8 kHz / 8.4 kHz) + 32 Hz wet HPF
+        // Q405/Q410 reconstruction LPFs + 32 Hz wet HPFs
         const double bbd1 = wetHpf1.process(outLpf1.processLowPass(raw1));
         const double bbd2 = wetHpf2.process(outLpf2.processLowPass(raw2));
 
-        // Authentic KLM-76 IC-32 mono summing: strong dry anchor + 2 lush chorused BBDs
-        const double ensRaw = (0.72 * x + 0.96 * bbd1 + 0.96 * bbd2) * 0.62;
-        const double ensMono = fastTanh(ensRaw * 0.85) * (1.0 / 0.85);
+        // Authentic KLM-76 IC-32 mono summing with warm 4558 headroom
+        const double ensRaw = (0.70 * x + 0.98 * bbd1 + 0.98 * bbd2) * 0.62;
+        const double ensMono = fastTanh(ensRaw * 0.88) * (1.0 / 0.88);
 
         const double targetBlend = enabled ? 1.0 : 0.0;
         wetBlend += fadeCoeff * (targetBlend - wetBlend);
@@ -134,29 +202,9 @@ public:
     }
 
 private:
-    inline double readHermite(const std::vector<double>& buf, double delaySamples) const noexcept
-    {
-        const double readPos = static_cast<double>(writeIdx) - delaySamples;
-        const int idx0 = static_cast<int>(std::floor(readPos));
-        const double frac = readPos - static_cast<double>(idx0);
-
-        const double ym1 = buf[static_cast<size_t>((idx0 - 1) & bufMask)];
-        const double y0  = buf[static_cast<size_t>(idx0 & bufMask)];
-        const double y1  = buf[static_cast<size_t>((idx0 + 1) & bufMask)];
-        const double y2  = buf[static_cast<size_t>((idx0 + 2) & bufMask)];
-
-        const double c0 = y0;
-        const double c1 = 0.5 * (y1 - ym1);
-        const double c2 = ym1 - 2.5 * y0 + 2.0 * y1 - 0.5 * y2;
-        const double c3 = 0.5 * (y2 - ym1) + 1.5 * (y0 - y1);
-        return ((c3 * frac + c2) * frac + c1) * frac + c0;
-    }
-
     double sr = 48000.0;
-    std::vector<double> delayBuf1;
-    std::vector<double> delayBuf2;
-    int bufMask = 2047;
-    int writeIdx = 0;
+    Mn3004BucketLine bbdLine1;
+    Mn3004BucketLine bbdLine2;
 
     StaticTptSvf inputLpf;
     StaticTptSvf outLpf1;

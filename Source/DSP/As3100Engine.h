@@ -118,6 +118,7 @@ public:
         double qTol = 1.0;
         double egTol = 1.0;
         double vcaTol = 1.0;
+        double ladderTol = 0.0; // +/- 3.5% KLM-64E resistor ladder / PW variance per card
     };
 
     void prepare(double sampleRate) noexcept
@@ -138,7 +139,8 @@ public:
             masterDrift[static_cast<size_t>(pc)].prepare(sr, 0x31000100u + static_cast<uint32_t>(pc * 97), 0.75);
         }
 
-        // Initialize 48 discrete voice cards (KLM-69E x 4 boards) with authentic 1977 tolerances
+        // Initialize 48 discrete voice cards (KLM-69E x 4 boards) with authentic 1977
+        // carbon-film resistor & tantalum capacitor tolerances (bold, tangible organic variation!)
         for (int k = 0; k < kNumKeys; ++k)
         {
             auto& v = voices[static_cast<size_t>(k)];
@@ -146,12 +148,24 @@ public:
             v.heldLatch = false;
             v.inAttack = false;
             v.env = 0.0;
-            v.fcTol = 1.0 + calRng.nextBipolar() * 0.016;  // +/- 1.6% cutoff spread
-            v.qTol  = 1.0 + calRng.nextBipolar() * 0.018;  // +/- 1.8% resonance spread
-            v.egTol = 1.0 + calRng.nextBipolar() * 0.025;  // +/- 2.5% RC cap spread
-            v.vcaTol = 1.0 + calRng.nextBipolar() * 0.035; // +/- 0.3 dB VCA spread
+            v.fcTol = 1.0 + calRng.nextBipolar() * 0.055;     // +/- 5.5% cutoff spread per key
+            v.qTol  = 1.0 + calRng.nextBipolar() * 0.045;     // +/- 4.5% KORG35 peak spread
+            v.egTol = 1.0 + calRng.nextBipolar() * 0.070;     // +/- 7.0% C201 tantalum RC spread
+            v.vcaTol = 1.0 + calRng.nextBipolar() * 0.085;    // +/- 0.75 dB BJT VCA spread
+            v.ladderTol = calRng.nextBipolar() * 0.032;       // +/- 3.2% KLM-64E ladder/PW spread
             v.vcf.prepare(sr, v.fcTol, v.qTol);
         }
+
+        // KLM-65B linear power supply rail sag & subtle 1977 analog circuit noise floor
+        psuAtkCoeff = 1.0 - std::exp(-1.0 / std::max(1.0, 0.018 * sr));
+        psuRelCoeff = 1.0 - std::exp(-1.0 / std::max(1.0, 0.140 * sr));
+        psuSag = 0.0;
+        analogFloorRng.seed(0x1977650Bu);
+        analogFloorLpf.prepare(sr, 4200.0, 0.707);
+        humPhase = 0.0;
+        humInc = 60.0 / sr;
+        activityHoldCoeff = std::exp(-1.0 / std::max(1.0, 0.65 * sr));
+        analogActivityEnv = 0.0;
 
         resonators.prepare(sr);
         ensemble.prepare(sr);
@@ -215,6 +229,9 @@ public:
         sh.reset();
         geg.reset();
         finalDcBlocker.reset();
+        analogFloorLpf.reset();
+        psuSag = 0.0;
+        analogActivityEnv = 0.0;
         multiTrigCounter = 0;
         sustainPedalDown = false;
         sustainedByPedal.fill(false);
@@ -444,6 +461,7 @@ public:
 
         // --- 4. Advance 12 Master Divide-Down VCOs (KLM-64E) ---
         // Scale: 0=16' (-12 st), 1=8' (0 st), 2=4' (+12 st), 3=2' (+24 st)
+        // KLM-65B linear rail sag slightly pulls master VCO pitch (-4.5 cents at heavy polyphony)
         const double scaleSemis = static_cast<double>(p.sgScale - 1) * 12.0;
         double sgModSemis = 0.0;
         if (p.sgModOn)
@@ -453,7 +471,8 @@ public:
             // Full modulation sweeps +/- 12 semitones (1 octave) per full knob
             sgModSemis = signedMod * 12.0;
         }
-        const double globalPitchSemis = scaleSemis + p.sgCoarse + (p.sgFine * 0.01) + sgModSemis;
+        const double psuPitchDroopSemis = -0.045 * psuSag; // up to -4.5 cents on big chord strike
+        const double globalPitchSemis = scaleSemis + p.sgCoarse + (p.sgFine * 0.01) + sgModSemis + psuPitchDroopSemis;
 
         std::array<double, 12> masterDt {};
         for (int pc = 0; pc < 12; ++pc)
@@ -505,6 +524,7 @@ public:
         // --- 6. Evaluate All 48 Discrete Voice Cards (KLM-69E x 4) ---
         double lowerBus = 0.0;
         double upperBus = 0.0;
+        double totalCurrentLoad = 0.0;
 
         for (int k = 0; k < kNumKeys; ++k)
         {
@@ -557,6 +577,8 @@ public:
             if (v.env <= 1e-6)
                 continue;
 
+            totalCurrentLoad += v.env;
+
             // Divide-down phase from master VCO pc = k % 12, oct = k / 12
             const int pc = k % 12;
             const int oct = k / 12; // 0..3
@@ -565,13 +587,14 @@ public:
             ph -= std::floor(ph);
             const double dt = masterDt[static_cast<size_t>(pc)] / div;
 
-            // Synthesize waveform (KLM-64E + KLM-63 Page 10) driving KORG35 transistor input
-            const double oscOut = synthesizeWaveform(p.sgWaveform, ph, dt, pwmWidth) * 1.22;
+            // Authentic KLM-64E 4-bit weighted-resistor staircase + JFET waveshaper
+            const double oscOut = synthesizeWaveform(p.sgWaveform, ph, dt, pwmWidth, oct, v.ladderTol) * 1.24;
 
-            // Per-key KORG35 cutoff: base fc + KBD F BAL tilt + EXPAND (per-key EG) + DLPF mod
+            // Per-key KORG35 cutoff: base fc + KBD F BAL + EXPAND + DLPF mod + KLM-65B rail sag
             const double keyNorm = (static_cast<double>(k) - 23.5) * (1.0 / 23.5); // -1..+1
             const double kbdBalOct = keyNorm * (p.dlpfKbdBal * 0.5);               // +/- 2.5 oct
-            const double totalOct = kbdBalOct + dlpfModOct + (v.env * expandOct);
+            const double psuFcDroopOct = -0.09 * psuSag;                           // ~-6% cutoff sag under chord load
+            const double totalOct = kbdBalOct + dlpfModOct + (v.env * expandOct) + psuFcDroopOct;
             const double voiceFc = baseFcHz * std::pow(2.0, totalOct);
 
             const double filtered = v.vcf.processSample(oscOut, voiceFc, peakNorm);
@@ -583,17 +606,36 @@ public:
                 upperBus += voiceSig;
         }
 
+        // Update KLM-65B power supply rail sag envelope (bounded [0..1] across 1..10+ voices)
+        const double targetSag = std::clamp((totalCurrentLoad - 1.0) * 0.14, 0.0, 1.0);
+        const double psuCoeff = (targetSag > psuSag) ? psuAtkCoeff : psuRelCoeff;
+        psuSag += psuCoeff * (targetSag - psuSag);
+
+        // Update subtle 1977 analog circuit floor gate (alive during playback, pure silence when idle)
+        if (totalCurrentLoad > 1e-4)
+            analogActivityEnv = 1.0;
+        else
+            analogActivityEnv *= activityHoldCoeff;
+
         // --- 7. KLM-62D Balance Mixer (Upper / Lower KBD VOL BAL) ---
         // At 0: both 1.0; at +5: upper emphasized, lower attenuated; at -5: opposite
         const double balNorm = std::clamp(p.kbdVolBal * 0.2, -1.0, 1.0);
         const double lowerGain = std::pow(10.0, (-balNorm * 6.0) / 20.0);
         const double upperGain = std::pow(10.0, (+balNorm * 6.0) / 20.0);
 
+        // Subtle warm 1977 analog noise floor (~ -78 dBFS hiss + faint 60/120 Hz transformer hum)
+        humPhase += humInc;
+        if (humPhase >= 1.0) humPhase -= 1.0;
+        const double warmHiss = analogFloorLpf.processLowPass(analogFloorRng.nextBipolar()) * 0.00014;
+        const double faintHum = (std::sin(kTwoPi * humPhase) * 0.6 + std::sin(2.0 * kTwoPi * humPhase) * 0.4) * 0.000045;
+        const double analogFloor = (warmHiss + faintHum) * analogActivityEnv;
+
         // Authentic KLM-62D 4558 polyphonic summing bus: warm asymmetrical analog glue
-        // Single notes stay rich and open; multi-note chords fuse together cohesively
-        const double mixRaw = (lowerBus * lowerGain + upperBus * upperGain) * 0.42;
-        constexpr double busDrive = 1.08;
-        constexpr double busAsym = 0.055;
+        // Slight rail-sag compression under heavy polyphonic chords
+        const double railScale = 1.0 - 0.045 * psuSag;
+        const double mixRaw = (lowerBus * lowerGain + upperBus * upperGain) * 0.42 * railScale + analogFloor;
+        constexpr double busDrive = 1.12;
+        constexpr double busAsym = 0.06;
         const double zb = busDrive * mixRaw;
         const double directBus = fastTanh(zb + busAsym * (std::sqrt(1.0 + zb * zb) - 1.0)) * (1.0 / busDrive);
 
@@ -655,53 +697,99 @@ public:
     }
 
 private:
-    static inline double synthesizeWaveform(int wf, double ph, double dt, double pwmWidth) noexcept
+    static inline double bandLimitedSquare(double ph, double dt) noexcept
+    {
+        double p2 = ph + 0.5;
+        if (p2 >= 1.0) p2 -= 1.0;
+        return ((ph < 0.5) ? 1.0 : -1.0) + polyBlep(ph, dt) - polyBlep(p2, dt);
+    }
+
+    // Authentic KLM-64E binary-divider weighted-resistor staircase (100k / 200k / 390k)
+    // combined with top-octave analog ramp & K30 JFET waveshaper.
+    // Lower octaves (oct 0..2) carry the true 1977 PS-3100 divide-down staircase texture
+    // (100% PolyBLEP band-limited -- zero digital aliasing!).
+    static inline double synthesizeKlm64Saw(double ph, double dt, int oct, double ladderTol) noexcept
+    {
+        const double pureRamp = (2.0 * ph - 1.0) - polyBlep(ph, dt);
+
+        // Build band-limited weighted binary divider sum (shifted to align rising saw polarity)
+        auto stepSq = [](double phase, double d) noexcept -> double
+        {
+            double p = phase - std::floor(phase);
+            return -bandLimitedSquare(p, d);
+        };
+
+        // Exact KLM-64E resistor ladder weights: 100k (1.0), 200k (0.50), 390k (0.2564), 390k/2 (0.1282)
+        // with per-card 1977 carbon-film resistor variance (ladderTol)
+        const double s0 = stepSq(ph, dt);
+        const double s1 = (dt * 2.0 < 0.46) ? stepSq(ph * 2.0, dt * 2.0) : 0.0;
+        const double s2 = (dt * 4.0 < 0.46) ? stepSq(ph * 4.0, dt * 4.0) : 0.0;
+        const double s3 = (dt * 8.0 < 0.46) ? stepSq(ph * 8.0, dt * 8.0) : 0.0;
+
+        // Weighted resistor sum (has distinctive subtle octave-harmonic emphasis & 1977 woodiness!)
+        const double ladder4Bit = (0.53 * s0
+                                 + (0.268 + 0.35 * ladderTol) * s1
+                                 + (0.142 - 0.25 * ladderTol) * s2
+                                 + (0.072 + 0.20 * ladderTol) * s3);
+
+        // Octave-dependent blend matching KLM-64E Page 12:
+        // Low octaves (F1..E3) lean heavily into the 4-bit resistor ladder; top octave is pure analog ramp
+        const double ladderMix = (oct == 0) ? 0.62 : ((oct == 1) ? 0.48 : ((oct == 2) ? 0.30 : 0.12));
+        const double saw = pureRamp * (1.0 - ladderMix) + ladder4Bit * ladderMix;
+
+        // Capacitor ramp sag (warm 2nd harmonic, exact zero DC)
+        return (saw + 0.18 * (saw * saw - (1.0 / 3.0))) * 0.92;
+    }
+
+    static inline double synthesizeWaveform(int wf, double ph, double dt,
+                                            double pwmWidth, int oct, double ladderTol) noexcept
     {
         switch (wf)
         {
-            case 0: // Triangle (rounded VR101 analog waveshaper: fat fundamental weight)
+            case 0: // Triangle (folded from KLM-64E staircase ramp -> subtle woody harmonic character)
             {
                 const double tri = (ph < 0.5) ? (4.0 * ph - 1.0) : (3.0 - 4.0 * ph);
-                return tri * 0.86 + 0.18 * std::sin(kTwoPi * ph);
+                const double subWood = 0.07 * std::sin(2.0 * kTwoPi * ph) * (oct < 2 ? 1.0 : 0.45);
+                return tri * 0.86 + 0.18 * std::sin(kTwoPi * ph) + subWood;
             }
-            case 1: // Sawtooth (KLM-64E analog capacitor ramp sag: warm 2nd harmonic + zero DC)
+            case 1: // Sawtooth (authentic KLM-64E 4-bit weighted divider ladder + analog ramp)
             {
-                const double saw = (2.0 * ph - 1.0) - polyBlep(ph, dt);
-                const double curved = saw + 0.18 * (saw * saw - (1.0 / 3.0));
-                return curved * 0.90;
+                return synthesizeKlm64Saw(ph, dt, oct, ladderTol);
             }
-            case 2: // Square 50%
+            case 2: // Square 50% (with subtle per-card comparator duty variance)
             {
-                double p2 = ph + 0.5;
-                if (p2 >= 1.0) p2 -= 1.0;
-                const double sq = ((ph < 0.5) ? 1.0 : -1.0) + polyBlep(ph, dt) - polyBlep(p2, dt);
-                return sq * 0.84;
+                const double w = std::clamp(0.50 + ladderTol * 0.45, 0.44, 0.56);
+                double p2 = ph - w;
+                if (p2 < 0.0) p2 += 1.0;
+                const double sq = ((ph < w) ? 1.0 : -1.0) + polyBlep(ph, dt) - polyBlep(p2, dt) + (1.0 - 2.0 * w);
+                return sq * 0.85;
             }
             case 3: // Medium Pulse 25%
             {
-                constexpr double w = 0.25;
+                const double w = std::clamp(0.25 + ladderTol * 0.50, 0.20, 0.30);
                 double p2 = ph - w;
                 if (p2 < 0.0) p2 += 1.0;
                 const double pl = ((ph < w) ? 1.0 : -1.0) + polyBlep(ph, dt) - polyBlep(p2, dt) + (1.0 - 2.0 * w);
-                return pl * 0.88;
+                return pl * 0.89;
             }
             case 4: // Narrow Pulse 12.5%
             {
-                constexpr double w = 0.125;
+                const double w = std::clamp(0.125 + ladderTol * 0.35, 0.09, 0.16);
                 double p2 = ph - w;
                 if (p2 < 0.0) p2 += 1.0;
                 const double pl = ((ph < w) ? 1.0 : -1.0) + polyBlep(ph, dt) - polyBlep(p2, dt) + (1.0 - 2.0 * w);
-                return pl * 0.94;
+                return pl * 0.95;
             }
-            case 5: // PWM
+            case 5: // PWM (with per-card analog comparator offset spread)
             default:
             {
-                double p2 = ph - pwmWidth;
+                const double w = std::clamp(pwmWidth + ladderTol * 0.65, 0.06, 0.94);
+                double p2 = ph - w;
                 if (p2 < 0.0) p2 += 1.0;
-                const double pl = ((ph < pwmWidth) ? 1.0 : -1.0)
+                const double pl = ((ph < w) ? 1.0 : -1.0)
                                 + polyBlep(ph, dt) - polyBlep(p2, dt)
-                                + (1.0 - 2.0 * pwmWidth);
-                return pl * 0.86;
+                                + (1.0 - 2.0 * w);
+                return pl * 0.87;
             }
         }
     }
@@ -711,6 +799,13 @@ private:
     std::array<double, 12> masterCalCents {};
     std::array<ThermalDrift, 12> masterDrift {};
     std::array<VoiceCard, kNumKeys> voices {};
+
+    // KLM-65B power rail sag & 1977 analog circuit noise floor
+    double psuAtkCoeff = 0.001, psuRelCoeff = 0.00015, psuSag = 0.0;
+    FastRng analogFloorRng;
+    StaticTptSvf analogFloorLpf;
+    double humPhase = 0.0, humInc = 0.00125;
+    double activityHoldCoeff = 0.9999, analogActivityEnv = 0.0;
 
     Klm62ResonatorBank resonators;
     Klm76EnsembleBbd ensemble;

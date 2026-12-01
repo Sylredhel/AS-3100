@@ -15,13 +15,11 @@ namespace as3100
 //        C101 = C102 = 0.033 uF, R101 = 100k, R102 = 150k => fc = 39.4 Hz, Q = 0.612
 //   2. Three parallel MFB Bandpass Filters (F101, F102, F103):
 //        Hamamatsu HTV P873D dual-LDR vactrols (100 Hz .. 10 kHz)
-//        Real-world loaded Q ~= 3.6 (broad, woody vocal body rather than thin needles)
-//        Generous resonant peak gain (+7.4 dB per band) into warm 4558 op-amp saturation
-//        Asymmetric CdS optical slew: ~8 ms rise, dual-stage 38 ms / 180 ms decay tail
-//   3. Unity non-inverting summing stage (IC13 4558) with warm headroom compression
-//   4. Equal-power / body-preserving INT blend (RES OUT 1 / RES OUT 2):
-//        Retains full dry bass weight across INT 0..8 while layering lush wooden
-//        formant body, smoothly reaching 100% pure resonator formants at INT = 10.
+//        Dramatic resonant formant peak (Q ~= 4.1, +9.4 dB into warm asymmetrical
+//        4558 op-amp overdrive) with realistic per-LDR optical lag spread so the
+//        three peaks breathe slightly asynchronously during MG-2 / S&H sweeps.
+//   3. Unity non-inverting summing stage (IC13 4558) with warm analog compression.
+//   4. Body-preserving equal-power INT crossfade (RES OUT 1 / RES OUT 2).
 class Klm62ResonatorBank
 {
 public:
@@ -33,15 +31,15 @@ public:
         inputHpf.prepare(sr, 39.4, 0.612);
         outputDc.prepare(sr, 3.5);
 
-        // Authentic Hamamatsu HTV P873D per-unit optical & loaded-Q spread
-        constexpr double atkMs[3]   = { 7.5,  9.0,  8.2 };
-        constexpr double relFast[3] = { 34.0, 42.0, 38.0 };
-        constexpr double relSlow[3] = { 165.0, 200.0, 182.0 };
-        constexpr double qLoaded[3] = { 3.45, 3.72, 3.58 };
+        // Distinct per-vactrol CdS optical curves (causes organic asynchronous breath!)
+        constexpr double atkMs[3]   = { 6.5,  11.5,  8.8 };
+        constexpr double relFast[3] = { 30.0, 48.0,  39.0 };
+        constexpr double relSlow[3] = { 150.0, 230.0, 185.0 };
+        constexpr double qLoaded[3] = { 3.95, 4.30,  4.12 };
 
         for (int i = 0; i < 3; ++i)
         {
-            vactrols[i].prepare(sr, atkMs[i], relFast[i], relSlow[i], 0.38);
+            vactrols[i].prepare(sr, atkMs[i], relFast[i], relSlow[i], 0.42);
             vactrols[i].reset(0.5);
             bandQ[i] = qLoaded[i];
             ic1eq[i] = 0.0;
@@ -74,17 +72,21 @@ public:
     {
         const double knobs[3] = { peak1Norm, peak2Norm, peak3Norm };
 
+        // Per-vactrol LED/LDR tracking knee variance (slightly unique sweep per band)
+        constexpr double modTrackScale[3] = { 0.94, 1.06, 1.00 };
+
         // Always update input HPF & vactrols so turning INT up never clicks
         const double hpIn = inputHpf.processHighPass(x);
 
-        // Rich resonant peak gain (+7.4 dB per band) saturating musically in 4558 stages
-        constexpr double bandPeakGain = 2.35;
+        // Bold 1977 resonant formant gain (+9.4 dB per band) pushing into warm 4558 grit
+        constexpr double bandPeakGain = 2.95;
 
         double sumBands = 0.0;
 
         for (int i = 0; i < 3; ++i)
         {
-            const double targetLog = std::clamp(knobs[i] + modCv * modIntNorm * 0.72, -0.15, 1.15);
+            const double targetLog = std::clamp(
+                knobs[i] + modCv * modIntNorm * 0.74 * modTrackScale[i], -0.15, 1.15);
             const double opticalLog = vactrols[i].process(targetLog);
 
             // 100 Hz .. 10,000 Hz exponential sweep
@@ -103,18 +105,22 @@ public:
             ic2eq[i] = 2.0 * v2 - ic2eq[i];
 
             const double bpUnit = k * v1;
-            // Warm 4558 op-amp per-band saturation
-            sumBands += fastTanh(bpUnit * bandPeakGain * 0.56) * (1.0 / 0.56);
+            // Asymmetrical 4558 per-band warm formant overdrive
+            const double z = bpUnit * bandPeakGain * 0.78;
+            const double bandSat = fastTanh(z + 0.075 * (std::sqrt(1.0 + z * z) - 1.0)) * (1.0 / 0.78);
+            sumBands += bandSat;
         }
 
         // IC13 summing stage (4558) warm glue + C111 DC block
-        const double resWet = outputDc.process(fastTanh(sumBands * 0.50) * (1.0 / 0.50));
+        const double zs = sumBands * 0.62;
+        const double resClipped = fastTanh(zs + 0.05 * (std::sqrt(1.0 + zs * zs) - 1.0)) * (1.0 / 0.62);
+        const double resWet = outputDc.process(resClipped);
 
-        // Equal-power / body-preserving blend:
-        // Keeps full bass foundation at mid INT (3..7), reaches 100% pure formant choir at INT = 10
+        // Equal-power / body-preserving crossfade:
+        // Retains full bass weight through INT 0..8, reaches 100% pure formant choir at INT = 10
         const double wet = std::clamp(intensityNorm, 0.0, 1.0);
         const double dryGain = std::cos(wet * (kPi * 0.5));
-        const double wetGain = std::sin(wet * (kPi * 0.5)) * 1.10;
+        const double wetGain = std::sin(wet * (kPi * 0.5)) * 1.08;
         return x * dryGain + resWet * wetGain;
     }
 
@@ -123,7 +129,7 @@ private:
     StaticTptSvf inputHpf;
     OnePoleHighPass outputDc;
     std::array<VactrolSlew, 3> vactrols;
-    std::array<double, 3> bandQ { 3.45, 3.72, 3.58 };
+    std::array<double, 3> bandQ { 3.95, 4.30, 4.12 };
     std::array<double, 3> ic1eq { 0.0, 0.0, 0.0 };
     std::array<double, 3> ic2eq { 0.0, 0.0, 0.0 };
 };

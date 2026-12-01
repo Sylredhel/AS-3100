@@ -132,7 +132,10 @@ public:
         {
             // Random initial oscillator phases (12 free-running top-octave master oscillators)
             masterPhase[static_cast<size_t>(pc)] = (0.5 * (calRng.nextBipolar() + 1.0)) * 8.0;
-            masterDrift[static_cast<size_t>(pc)].prepare(sr, 0x31000100u + static_cast<uint32_t>(pc * 97), 0.20);
+            // Natural 1977 VR11-16 trimmer calibration tolerance (+/- 1.8 cents fixed per pitch class)
+            // plus +/- 0.75 cents independent slow thermal drift (octaves remain 100% phase-locked)
+            masterCalCents[static_cast<size_t>(pc)] = calRng.nextBipolar() * 1.80;
+            masterDrift[static_cast<size_t>(pc)].prepare(sr, 0x31000100u + static_cast<uint32_t>(pc * 97), 0.75);
         }
 
         // Initialize 48 discrete voice cards (KLM-69E x 4 boards) with authentic 1977 tolerances
@@ -459,7 +462,8 @@ public:
             const int topMidi = kLowestMidiNote + 36 + pc;
             const int noteClass = topMidi % 12; // 0=C .. 11=B
             const double tempSemis = p.temperamentCents[static_cast<size_t>(noteClass)] * 0.01;
-            const double driftSemis = masterDrift[static_cast<size_t>(pc)].processCents() * 0.01;
+            const double driftSemis = (masterCalCents[static_cast<size_t>(pc)]
+                                       + masterDrift[static_cast<size_t>(pc)].processCents()) * 0.01;
             const double totalMidi = static_cast<double>(topMidi) + globalPitchSemis + tempSemis + driftSemis;
             const double freqHz = std::clamp(440.0 * std::pow(2.0, (totalMidi - 69.0) / 12.0), 8.0, sr * 0.44);
             const double dt = freqHz / sr;
@@ -561,8 +565,8 @@ public:
             ph -= std::floor(ph);
             const double dt = masterDt[static_cast<size_t>(pc)] / div;
 
-            // Synthesize waveform (KLM-64E + KLM-63 Page 10)
-            const double oscOut = synthesizeWaveform(p.sgWaveform, ph, dt, pwmWidth);
+            // Synthesize waveform (KLM-64E + KLM-63 Page 10) driving KORG35 transistor input
+            const double oscOut = synthesizeWaveform(p.sgWaveform, ph, dt, pwmWidth) * 1.22;
 
             // Per-key KORG35 cutoff: base fc + KBD F BAL tilt + EXPAND (per-key EG) + DLPF mod
             const double keyNorm = (static_cast<double>(k) - 23.5) * (1.0 / 23.5); // -1..+1
@@ -585,9 +589,13 @@ public:
         const double lowerGain = std::pow(10.0, (-balNorm * 6.0) / 20.0);
         const double upperGain = std::pow(10.0, (+balNorm * 6.0) / 20.0);
 
-        // Polyphonic bus scaling (~0.24 per voice leaves lush 4558 headroom for 6-10 note chords)
-        const double mixRaw = (lowerBus * lowerGain + upperBus * upperGain) * 0.24;
-        const double directBus = fastTanh(mixRaw * 0.72) * (1.0 / 0.72);
+        // Authentic KLM-62D 4558 polyphonic summing bus: warm asymmetrical analog glue
+        // Single notes stay rich and open; multi-note chords fuse together cohesively
+        const double mixRaw = (lowerBus * lowerGain + upperBus * upperGain) * 0.42;
+        constexpr double busDrive = 1.08;
+        constexpr double busAsym = 0.055;
+        const double zb = busDrive * mixRaw;
+        const double directBus = fastTanh(zb + busAsym * (std::sqrt(1.0 + zb * zb) - 1.0)) * (1.0 / busDrive);
 
         // --- 8. KLM-62 Triple Vactrol Bandpass Resonators ---
         // Exact Page 5 wiring:
@@ -634,16 +642,16 @@ public:
         const double postVca2 = postVca1 * (smVca2Bypass + (1.0 - smVca2Bypass) * vca2Gain);
 
         // --- 12. Final Out (F VOL) + Direct Out (D VOL) Mono Bus ---
-        // Audio taper volume pot (log feel: 5 = ~-9 dB nominal studio level, 10 = full)
-        const double fGain = smFinalVol * smFinalVol * 1.45;
-        const double dGain = smDirectVol * smDirectVol * 1.45;
+        // Studio-calibrated audio taper (F VOL = 6 delivers weighty -10..-6 dBFS chords)
+        const double fGain = std::pow(std::max(0.0, smFinalVol), 1.5) * 1.55;
+        const double dGain = std::pow(std::max(0.0, smDirectVol), 1.5) * 1.55;
         const double outMono = finalDcBlocker.process(postVca2 * fGain + directBus * dGain);
 
         // Store outputs for next sample's feedback-safe patch evaluation
         prevOuts = curOuts;
 
-        // Clean analog safety limiting (never clips brutally or emits NaN)
-        return sanitizeFloat(static_cast<float>(fastTanh(outMono * 0.85) * (1.0 / 0.85)));
+        // Smooth analog output stage limiting (warm compression on huge chords, zero NaN)
+        return sanitizeFloat(static_cast<float>(fastTanh(outMono * 0.90) * (1.0 / 0.90)));
     }
 
 private:
@@ -651,31 +659,31 @@ private:
     {
         switch (wf)
         {
-            case 0: // Triangle (warm waveshaped analog triangle)
+            case 0: // Triangle (rounded VR101 analog waveshaper: fat fundamental weight)
             {
                 const double tri = (ph < 0.5) ? (4.0 * ph - 1.0) : (3.0 - 4.0 * ph);
-                return tri * 0.92 + 0.06 * std::sin(kTwoPi * ph);
+                return tri * 0.86 + 0.18 * std::sin(kTwoPi * ph);
             }
-            case 1: // Sawtooth (PolyBLEP band-limited KLM-64E analog ramp)
+            case 1: // Sawtooth (KLM-64E analog capacitor ramp sag: warm 2nd harmonic + zero DC)
             {
                 const double saw = (2.0 * ph - 1.0) - polyBlep(ph, dt);
-                return saw * 0.82;
+                const double curved = saw + 0.18 * (saw * saw - (1.0 / 3.0));
+                return curved * 0.90;
             }
             case 2: // Square 50%
             {
                 double p2 = ph + 0.5;
                 if (p2 >= 1.0) p2 -= 1.0;
                 const double sq = ((ph < 0.5) ? 1.0 : -1.0) + polyBlep(ph, dt) - polyBlep(p2, dt);
-                return sq * 0.72;
+                return sq * 0.84;
             }
             case 3: // Medium Pulse 25%
             {
                 constexpr double w = 0.25;
                 double p2 = ph - w;
                 if (p2 < 0.0) p2 += 1.0;
-                // DC-centered pulse
                 const double pl = ((ph < w) ? 1.0 : -1.0) + polyBlep(ph, dt) - polyBlep(p2, dt) + (1.0 - 2.0 * w);
-                return pl * 0.78;
+                return pl * 0.88;
             }
             case 4: // Narrow Pulse 12.5%
             {
@@ -683,7 +691,7 @@ private:
                 double p2 = ph - w;
                 if (p2 < 0.0) p2 += 1.0;
                 const double pl = ((ph < w) ? 1.0 : -1.0) + polyBlep(ph, dt) - polyBlep(p2, dt) + (1.0 - 2.0 * w);
-                return pl * 0.85;
+                return pl * 0.94;
             }
             case 5: // PWM
             default:
@@ -693,13 +701,14 @@ private:
                 const double pl = ((ph < pwmWidth) ? 1.0 : -1.0)
                                 + polyBlep(ph, dt) - polyBlep(p2, dt)
                                 + (1.0 - 2.0 * pwmWidth);
-                return pl * 0.76;
+                return pl * 0.86;
             }
         }
     }
 
     double sr = 48000.0;
     std::array<double, 12> masterPhase {};
+    std::array<double, 12> masterCalCents {};
     std::array<ThermalDrift, 12> masterDrift {};
     std::array<VoiceCard, kNumKeys> voices {};
 

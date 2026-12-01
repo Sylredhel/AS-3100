@@ -103,23 +103,23 @@ inline std::vector<FactoryPreset> createFactoryPresets()
         auto p = makeNormalSetting();
         p.sgWaveform = 1;       // Sawtooth
         p.sgScale = 1;          // 8'
-        p.dlpfFc = 5.4;
-        p.dlpfPeak = 3.8;
+        p.dlpfFc = 5.6;
+        p.dlpfPeak = 4.2;
         p.dlpfKbdBal = 1.2;
         p.dlpfExpand = 2.6;
-        p.emAttack = 4.2;
+        p.emAttack = 4.0;
         p.emDecay = 6.8;
-        p.emSustain = 7.4;
+        p.emSustain = 7.6;
         p.emReleaseMode = 2;    // R (long analog release)
-        p.resoInt = 6.8;
-        p.reso1 = 2.3;          // ~290 Hz woody body
-        p.reso2 = 4.9;          // ~950 Hz vocal warmth
-        p.reso3 = 7.2;          // ~2750 Hz dusty air
+        p.resoInt = 6.2;
+        p.reso1 = 1.5;          // ~200 Hz warm woody low-mid foundation
+        p.reso2 = 4.6;          // ~830 Hz vocal chest warmth
+        p.reso3 = 7.0;          // ~2500 Hz dusty air
         p.resoByMg2 = true;
-        p.resoExtInt = 3.2;
-        p.mg2Freq = 1.6;        // Slow breathing vactrol sweep
+        p.resoExtInt = 3.0;
+        p.mg2Freq = 1.5;        // Slow breathing vactrol sweep
         p.ensembleOn = true;
-        p.finalVol = 6.8;
+        p.finalVol = 6.2;
         list.push_back({ "02. Resonator Ensemble Pad", p, {} });
     }
 
@@ -129,22 +129,22 @@ inline std::vector<FactoryPreset> createFactoryPresets()
         p.sgWaveform = 5;       // PWM
         p.sgPwmInt = 6.4;
         p.dlpfFc = 6.2;
-        p.dlpfPeak = 2.4;
+        p.dlpfPeak = 2.8;
         p.dlpfKbdBal = 0.8;
         p.dlpfExpand = 1.8;
-        p.emAttack = 5.2;
+        p.emAttack = 5.0;
         p.emDecay = 7.4;
         p.emSustain = 8.6;
         p.emReleaseMode = 2;
-        p.resoInt = 5.4;
-        p.reso1 = 1.9;
-        p.reso2 = 4.4;
+        p.resoInt = 5.5;
+        p.reso1 = 1.4;
+        p.reso2 = 4.3;
         p.reso3 = 6.6;
         p.resoByMg2 = true;
         p.resoExtInt = 2.0;
-        p.mg2Freq = 2.2;
+        p.mg2Freq = 2.1;
         p.ensembleOn = true;
-        p.finalVol = 6.6;
+        p.finalVol = 6.0;
         list.push_back({ "03. Analog Wooden Strings", p, {} });
     }
 
@@ -153,27 +153,27 @@ inline std::vector<FactoryPreset> createFactoryPresets()
         auto p = makeNormalSetting();
         p.sgWaveform = 3;       // Medium Pulse 25%
         p.dlpfFc = 3.8;
-        p.dlpfPeak = 4.5;
+        p.dlpfPeak = 4.8;
         p.dlpfExpand = 2.2;
         p.dlpfModOn = true;
         p.dlpfExtInt = 4.4;     // GEG swells the chord!
         p.gegTrigSelect = 2;    // Triggers when >= 2 notes held
         p.gegDelay = 1.2;
-        p.gegAttack = 5.8;
+        p.gegAttack = 5.6;
         p.gegRelease = 5.5;
-        p.emAttack = 2.8;
+        p.emAttack = 2.6;
         p.emDecay = 6.2;
-        p.emSustain = 6.8;
+        p.emSustain = 7.0;
         p.emReleaseMode = 2;
-        p.resoInt = 5.8;
-        p.reso1 = 2.8;
-        p.reso2 = 5.3;
-        p.reso3 = 7.6;
+        p.resoInt = 5.6;
+        p.reso1 = 1.8;
+        p.reso2 = 5.1;
+        p.reso3 = 7.4;
         p.resoByMg2 = true;
         p.resoExtInt = 2.5;
         p.mg2Freq = 1.2;
         p.ensembleOn = true;
-        p.finalVol = 6.8;
+        p.finalVol = 6.2;
         list.push_back({ "04. Chord Swell Pulse", p, {} });
     }
 

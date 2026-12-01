@@ -95,10 +95,10 @@ inline std::vector<FactoryPreset> createFactoryPresets()
     // 01. Normal Setting (Manual Fig. 2)
     {
         auto p = makeNormalSetting();
-        list.push_back({ "01. Normal Setting (1977 Init)", p, {} });
+        list.push_back({ "01. Normal Setting (Init)", p, {} });
     }
 
-    // 02. Kiasmos - Looped Resonator Pad
+    // 02. Resonator Ensemble Pad
     {
         auto p = makeNormalSetting();
         p.sgWaveform = 1;       // Sawtooth
@@ -120,10 +120,10 @@ inline std::vector<FactoryPreset> createFactoryPresets()
         p.mg2Freq = 1.6;        // Slow breathing vactrol sweep
         p.ensembleOn = true;
         p.finalVol = 6.8;
-        list.push_back({ "02. Kiasmos - Looped Resonator Pad", p, {} });
+        list.push_back({ "02. Resonator Ensemble Pad", p, {} });
     }
 
-    // 03. Kiasmos - Reykjavik Wooden Strings
+    // 03. Analog Wooden Strings
     {
         auto p = makeNormalSetting();
         p.sgWaveform = 5;       // PWM
@@ -145,10 +145,10 @@ inline std::vector<FactoryPreset> createFactoryPresets()
         p.mg2Freq = 2.2;
         p.ensembleOn = true;
         p.finalVol = 6.6;
-        list.push_back({ "03. Kiasmos - Reykjavik Wooden Strings", p, {} });
+        list.push_back({ "03. Analog Wooden Strings", p, {} });
     }
 
-    // 04. Kiasmos - Felt Pulse & Chord Swell
+    // 04. Chord Swell Pulse
     {
         auto p = makeNormalSetting();
         p.sgWaveform = 3;       // Medium Pulse 25%
@@ -174,10 +174,10 @@ inline std::vector<FactoryPreset> createFactoryPresets()
         p.mg2Freq = 1.2;
         p.ensembleOn = true;
         p.finalVol = 6.8;
-        list.push_back({ "04. Kiasmos - Felt Pulse Chord Swell", p, {} });
+        list.push_back({ "04. Chord Swell Pulse", p, {} });
     }
 
-    // 05. Kiasmos - Microtonal Mist
+    // 05. Microtonal Mist Pad
     {
         auto p = makeNormalSetting();
         // Subtle organic micro-detuning per pitch class (gives delicate harmonic beating)
@@ -199,7 +199,7 @@ inline std::vector<FactoryPreset> createFactoryPresets()
         p.mg2Freq = 0.9;
         p.ensembleOn = true;
         p.finalVol = 7.2;
-        list.push_back({ "05. Kiasmos - Microtonal Mist", p, {} });
+        list.push_back({ "05. Microtonal Mist Pad", p, {} });
     }
 
     // 06. 1977 Warm Poly Brass
@@ -430,7 +430,7 @@ inline std::vector<FactoryPreset> createFactoryPresets()
         list.push_back({ "15. Formant Vowel Choir", p, {} });
     }
 
-    // 16. Dark Tape Pluck (Damped)
+    // 16. Dark Analog Pluck (Damped)
     {
         auto p = makeNormalSetting();
         p.sgWaveform = 3;
@@ -448,7 +448,7 @@ inline std::vector<FactoryPreset> createFactoryPresets()
         p.reso3 = 6.9;
         p.ensembleOn = true;
         p.finalVol = 6.8;
-        list.push_back({ "16. Dark Tape Pluck (Damped)", p, {} });
+        list.push_back({ "16. Dark Analog Pluck (Damped)", p, {} });
     }
 
     return list;

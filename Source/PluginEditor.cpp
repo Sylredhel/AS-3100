@@ -197,7 +197,7 @@ As3100AudioProcessorEditor::As3100AudioProcessorEditor(As3100AudioProcessor& p)
     configureKnob(reso3Knob, "reso3",
                   "RESO 3 (100 Hz..10 kHz): Peak frequency of Vactrol Bandpass Resonator 3 (HTV P873D, constant Q=5.0).");
     configureSwitch(resoByMg2Btn, "resoByMg2",
-                    "RESO by MG2: Sweeps all 3 Vactrol Resonator bands organically using MG-2 triangle LFO (signature Kiasmos shimmer).",
+                    "RESO by MG2: Sweeps all 3 Vactrol Resonator bands organically using MG-2 triangle LFO (liquid formant shimmer).",
                     false, "MG2", "ON");
     configureKnob(resoExtIntKnob, "resoExtInt",
                   "RESO EXT MOD INT (0..10): Modulation depth for RESO f external CV jack (or extra MG-2 sweep depth when unpatched).");

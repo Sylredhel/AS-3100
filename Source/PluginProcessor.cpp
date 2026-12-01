@@ -133,7 +133,7 @@ As3100AudioProcessor::As3100AudioProcessor()
       factoryPresets(as3100::createFactoryPresets())
 {
     cacheParameterPointers();
-    // Open immediately on the signature Kiasmos Resonator Pad while keeping Normal Setting as #01
+    // Open immediately on Resonator Ensemble Pad while keeping Normal Setting as #01
     loadFactoryPreset(1);
 }
 
